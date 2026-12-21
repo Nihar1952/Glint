@@ -412,7 +412,7 @@ void ClipboardModule::deleteImageFile(const std::wstring& fileName) const {
     DeleteFileW(full.c_str());
 }
 
-void ClipboardModule::clearUnpinnedEntries() {
+void ClipboardModule::clearUnpinnedEntries(bool alsoClearSystemClipboard) {
     auto it = m_items.begin();
     while (it != m_items.end()) {
         if (!it->pinned) {
@@ -426,7 +426,80 @@ void ClipboardModule::clearUnpinnedEntries() {
     }
     m_scrollOffset = 0;
     m_copiedRow = -1;
+    m_copiedLabel.clear();
+    m_lassoPending = false;
+    m_lassoActive = false;
+    m_lassoBaseSelection.clear();
+    m_dragCandidateIdx = -1;
+    m_plainClickPending = false;
+    clearSelection();
     saveToDisk();
+
+    bool sysCleared = false;
+    if (alsoClearSystemClipboard) {
+        if (OpenClipboard(nullptr)) {
+            m_ignoreNextUpdate = true;
+            if (EmptyClipboard()) {
+                sysCleared = true;
+            } else {
+                m_ignoreNextUpdate = false;
+            }
+            CloseClipboard();
+        }
+    }
+
+    m_clearedLabel = sysCleared ? L"Cleared + system clipboard" : L"Clipboard cleared";
+    m_clearedUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+}
+
+void ClipboardModule::clearSelection() {
+    m_selectedIndices.clear();
+    m_selectionAnchor = -1;
+}
+
+void ClipboardModule::pruneSelection() {
+    const int n = static_cast<int>(m_items.size());
+    for (auto it = m_selectedIndices.begin(); it != m_selectedIndices.end();) {
+        if (*it < 0 || *it >= n) {
+            it = m_selectedIndices.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (m_selectionAnchor < 0 || m_selectionAnchor >= n) {
+        m_selectionAnchor = -1;
+    }
+}
+
+std::vector<std::wstring> ClipboardModule::collectSelectedFilePaths(const std::set<int>& indices) const {
+    std::vector<std::wstring> out;
+    std::set<std::wstring> seenLower;
+
+    auto tryAddPath = [&](const std::wstring& path) {
+        if (path.empty()) return;
+        DWORD attrs = GetFileAttributesW(path.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) return;
+
+        std::wstring key = path;
+        for (wchar_t& ch : key) ch = static_cast<wchar_t>(std::towlower(ch));
+        if (seenLower.insert(key).second) {
+            out.push_back(path);
+        }
+    };
+
+    const int n = static_cast<int>(m_items.size());
+    for (int idx : indices) {
+        if (idx < 0 || idx >= n) continue;
+        const auto& entry = m_items[idx];
+        if (entry.kind == EntryKind::Files) {
+            for (const auto& p : entry.filePaths) {
+                tryAddPath(p);
+            }
+        } else if (entry.kind == EntryKind::Image && !entry.imageFileName.empty()) {
+            tryAddPath(imagesDir() + L"\\" + entry.imageFileName);
+        }
+    }
+    return out;
 }
 
 size_t ClipboardModule::countPinned() const {
@@ -729,6 +802,7 @@ void ClipboardModule::pushEntry(Entry&& entry, bool asPinned) {
             m_items.push_front(std::move(promoted));
             rebuildOrderedView();
             m_scrollOffset = 0;
+            clearSelection();
             saveToDisk();
             return;
         }
@@ -754,6 +828,7 @@ void ClipboardModule::pushEntry(Entry&& entry, bool asPinned) {
         if (!removed) break;
     }
     m_scrollOffset = 0;
+    clearSelection();
     saveToDisk();
 }
 
@@ -1006,6 +1081,9 @@ bool ClipboardModule::copyEntryToClipboard(size_t index) {
         if (!wasPinned) {
             m_copiedRow = static_cast<int>(countPinned());
         }
+        m_selectedIndices.clear();
+        m_selectedIndices.insert(m_copiedRow);
+        m_selectionAnchor = m_copiedRow;
         m_copiedLabel = L"Copied";
         m_copiedUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(1100);
     }
@@ -1054,21 +1132,24 @@ void ClipboardModule::togglePin(size_t index) {
     if (index >= m_items.size()) return;
     m_items[index].pinned = !m_items[index].pinned;
     rebuildOrderedView();
+    clearSelection();
     saveToDisk();
 }
 
 bool ClipboardModule::startDragOut(size_t index) {
     if (index >= m_items.size()) return false;
-    const auto& entry = m_items[index];
+    pruneSelection();
 
     std::vector<GlintDragDataObject::Payload> payloads;
-    if (entry.kind == EntryKind::Text && !entry.fullText.empty()) {
-        size_t bytes = (entry.fullText.size() + 1) * sizeof(wchar_t);
-        std::vector<uint8_t> buf(bytes);
-        std::memcpy(buf.data(), entry.fullText.c_str(), bytes);
-        payloads.push_back({ CF_UNICODETEXT, std::move(buf) });
-    } else if (entry.kind == EntryKind::Files && !entry.filePaths.empty()) {
-        if (HGLOBAL hDrop = allocDropFilesHGlobal(entry.filePaths)) {
+    const bool isMultiDrag = (m_selectedIndices.size() >= 2 &&
+                              m_selectedIndices.count(static_cast<int>(index)) > 0);
+    int badgeCount = 0;
+
+    if (isMultiDrag) {
+        auto allPaths = collectSelectedFilePaths(m_selectedIndices);
+        if (allPaths.empty()) return false;
+        badgeCount = static_cast<int>(allPaths.size());
+        if (HGLOBAL hDrop = allocDropFilesHGlobal(allPaths)) {
             SIZE_T sz = GlobalSize(hDrop);
             if (void* ptr = GlobalLock(hDrop)) {
                 std::vector<uint8_t> buf(sz);
@@ -1078,27 +1159,46 @@ bool ClipboardModule::startDragOut(size_t index) {
             }
             GlobalFree(hDrop);
         }
-    } else if (entry.kind == EntryKind::Image && !entry.imageFileName.empty()) {
-        std::wstring pngPath = imagesDir() + L"\\" + entry.imageFileName;
-        if (HGLOBAL hDrop = allocDropFilesHGlobal({ pngPath })) {
-            SIZE_T sz = GlobalSize(hDrop);
-            if (void* ptr = GlobalLock(hDrop)) {
-                std::vector<uint8_t> buf(sz);
-                std::memcpy(buf.data(), ptr, sz);
-                GlobalUnlock(hDrop);
-                payloads.push_back({ CF_HDROP, std::move(buf) });
+    } else {
+        const auto& entry = m_items[index];
+        if (entry.kind == EntryKind::Text && !entry.fullText.empty()) {
+            size_t bytes = (entry.fullText.size() + 1) * sizeof(wchar_t);
+            std::vector<uint8_t> buf(bytes);
+            std::memcpy(buf.data(), entry.fullText.c_str(), bytes);
+            payloads.push_back({ CF_UNICODETEXT, std::move(buf) });
+        } else if (entry.kind == EntryKind::Files && !entry.filePaths.empty()) {
+            if (HGLOBAL hDrop = allocDropFilesHGlobal(entry.filePaths)) {
+                SIZE_T sz = GlobalSize(hDrop);
+                if (void* ptr = GlobalLock(hDrop)) {
+                    std::vector<uint8_t> buf(sz);
+                    std::memcpy(buf.data(), ptr, sz);
+                    GlobalUnlock(hDrop);
+                    payloads.push_back({ CF_HDROP, std::move(buf) });
+                }
+                GlobalFree(hDrop);
             }
-            GlobalFree(hDrop);
-        }
-        std::vector<uint8_t> pngBytes;
-        if (readFileBytes(pngPath, pngBytes)) {
-            std::vector<uint8_t> dibBytes;
-            if (decodePngToDibBytes(pngBytes, dibBytes)) {
-                payloads.push_back({ CF_DIB, std::move(dibBytes) });
+        } else if (entry.kind == EntryKind::Image && !entry.imageFileName.empty()) {
+            std::wstring pngPath = imagesDir() + L"\\" + entry.imageFileName;
+            if (HGLOBAL hDrop = allocDropFilesHGlobal({ pngPath })) {
+                SIZE_T sz = GlobalSize(hDrop);
+                if (void* ptr = GlobalLock(hDrop)) {
+                    std::vector<uint8_t> buf(sz);
+                    std::memcpy(buf.data(), ptr, sz);
+                    GlobalUnlock(hDrop);
+                    payloads.push_back({ CF_HDROP, std::move(buf) });
+                }
+                GlobalFree(hDrop);
             }
-            const UINT cfPng = pngClipboardFormat();
-            if (cfPng != 0) {
-                payloads.push_back({ cfPng, std::move(pngBytes) });
+            std::vector<uint8_t> pngBytes;
+            if (readFileBytes(pngPath, pngBytes)) {
+                std::vector<uint8_t> dibBytes;
+                if (decodePngToDibBytes(pngBytes, dibBytes)) {
+                    payloads.push_back({ CF_DIB, std::move(dibBytes) });
+                }
+                const UINT cfPng = pngClipboardFormat();
+                if (cfPng != 0) {
+                    payloads.push_back({ cfPng, std::move(pngBytes) });
+                }
             }
         }
     }
@@ -1108,6 +1208,19 @@ bool ClipboardModule::startDragOut(size_t index) {
     if (GetCapture()) {
         ReleaseCapture();
     }
+
+    struct DragScopeGuard {
+        bool& active;
+        int& badge;
+        explicit DragScopeGuard(bool& a, int& b, int count) : active(a), badge(b) {
+            active = true;
+            badge = count;
+        }
+        ~DragScopeGuard() {
+            active = false;
+            badge = 0;
+        }
+    } guard(m_oleDragActive, m_dragBadgeCount, badgeCount);
 
     auto dataObj = winrt::make<GlintDragDataObject>(std::move(payloads));
     auto dropSrc = winrt::make<GlintDropSource>();
@@ -1122,6 +1235,11 @@ void ClipboardModule::onWake() {
     m_hoverPathIdx = -1;
     m_hoverClear = false;
     m_dragCandidateIdx = -1;
+    m_plainClickPending = false;
+    m_lassoPending = false;
+    m_lassoActive = false;
+    m_lassoBaseSelection.clear();
+    pruneSelection();
 }
 
 void ClipboardModule::onSleep() {
@@ -1132,6 +1250,11 @@ void ClipboardModule::onSleep() {
     m_copiedRow = -1;
     m_copiedLabel.clear();
     m_dragCandidateIdx = -1;
+    m_plainClickPending = false;
+    m_lassoPending = false;
+    m_lassoActive = false;
+    m_lassoBaseSelection.clear();
+    clearSelection();
     if (GetCapture()) {
         ReleaseCapture();
     }
@@ -1139,8 +1262,8 @@ void ClipboardModule::onSleep() {
 
 ClipboardModule::Layout ClipboardModule::computeLayout(const D2D1_RECT_F& c) const {
     Layout l{};
-    l.headerRect = D2D1::RectF(c.left, c.top, c.right - 98.0f, c.top + 22.0f);
-    l.clearBtn = D2D1::RectF(c.right - 92.0f, c.top + 1.0f, c.right, c.top + 21.0f);
+    l.headerRect = D2D1::RectF(c.left, c.top, c.right - 62.0f, c.top + 22.0f);
+    l.clearBtn = D2D1::RectF(c.right - 56.0f, c.top + 1.0f, c.right, c.top + 21.0f);
     l.listRect = D2D1::RectF(c.left, c.top + 26.0f, c.right, c.bottom);
 
     size_t pinnedCnt = countPinned();
@@ -1278,39 +1401,68 @@ void ClipboardModule::render(
         D2D1::ColorF(IModule::kUnifiedAccentTint.r, IModule::kUnifiedAccentTint.g, IModule::kUnifiedAccentTint.b, 0.95f * opacity),
         accentBrush.put());
 
+    auto now = std::chrono::steady_clock::now();
+    bool showCleared = (now < m_clearedUntil);
+    size_t unpinnedCntNow = countUnpinned();
+
     if (m_headerFormat) {
         size_t pinnedCnt = countPinned();
-        size_t unpinnedCnt = m_items.size() - pinnedCnt;
-        wchar_t hbuf[96]{};
-        if (pinnedCnt > 0) {
-            std::swprintf(hbuf, 96, L"%zu pinned  \u2022  %zu/%zu history  \u2022  Drop files/images",
-                          pinnedCnt, unpinnedCnt, kMaxItems);
+        wchar_t hbuf[112]{};
+        if (showCleared && !m_clearedLabel.empty()) {
+            std::swprintf(hbuf, 112, L"%s", m_clearedLabel.c_str());
+        } else if (m_selectedIndices.size() >= 2) {
+            int fileCount = static_cast<int>(collectSelectedFilePaths(m_selectedIndices).size());
+            if (m_dragBadgeCount >= 2) {
+                std::swprintf(hbuf, 112, L"Dragging %d files  \u2022  Esc to clear", m_dragBadgeCount);
+            } else if (fileCount >= 2) {
+                std::swprintf(hbuf, 112, L"%d files selected  \u2022  Drag out or Esc to clear", fileCount);
+            } else {
+                std::swprintf(hbuf, 112, L"%zu selected  \u2022  Ctrl/Shift+Click  \u2022  Esc to clear", m_selectedIndices.size());
+            }
+        } else if (pinnedCnt > 0) {
+            std::swprintf(hbuf, 112, L"%zu pinned  \u2022  %zu/%zu history  \u2022  Shift+Clear empties PC",
+                          pinnedCnt, unpinnedCntNow, kMaxItems);
         } else {
-            std::swprintf(hbuf, 96, L"%zu / %zu  \u2022  Click copy  \u2022  Drop files/images",
-                          unpinnedCnt, kMaxItems);
+            std::swprintf(hbuf, 112, L"%zu / %zu  \u2022  Click copy  \u2022  Shift+Clear empties PC",
+                          unpinnedCntNow, kMaxItems);
         }
         dc->DrawTextW(hbuf, static_cast<UINT32>(std::wcslen(hbuf)),
-                      m_headerFormat.get(), l.headerRect, mutedBrush.get());
+                      m_headerFormat.get(), l.headerRect,
+                      (showCleared || m_selectedIndices.size() >= 2) ? accentBrush.get() : mutedBrush.get());
     }
 
-    if (countUnpinned() > 0 && m_centerFormat) {
-        dc->FillRoundedRectangle(D2D1::RoundedRect(l.clearBtn, 7.0f, 7.0f),
-                                 m_hoverClear ? hoverBg.get() : rowBg.get());
-        const wchar_t* clrTxt = L"Clear Unpinned";
-        dc->DrawTextW(clrTxt, static_cast<UINT32>(std::wcslen(clrTxt)),
-                      m_centerFormat.get(), l.clearBtn, textBrush.get());
+    if (m_centerFormat) {
+        bool canClear = (unpinnedCntNow > 0);
+        D2D1_ROUNDED_RECT clrRr = D2D1::RoundedRect(l.clearBtn, 7.0f, 7.0f);
+        if (canClear) {
+            dc->FillRoundedRectangle(clrRr, m_hoverClear ? badgeBg.get() : rowBg.get());
+            if (m_hoverClear) {
+                dc->DrawRoundedRectangle(clrRr, accentBrush.get(), 1.0f);
+            } else {
+                dc->DrawRoundedRectangle(clrRr, badgeBg.get(), 1.0f);
+            }
+            dc->DrawTextW(L"Clear", 5, m_centerFormat.get(), l.clearBtn, textBrush.get());
+        } else {
+            winrt::com_ptr<ID2D1SolidColorBrush> dimBg;
+            dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.03f * opacity), dimBg.put());
+            winrt::com_ptr<ID2D1SolidColorBrush> dimTxt;
+            dc->CreateSolidColorBrush(D2D1::ColorF(0.82f, 0.86f, 0.94f, 0.30f * opacity), dimTxt.put());
+            dc->FillRoundedRectangle(clrRr, dimBg.get());
+            dc->DrawTextW(L"Clear", 5, m_centerFormat.get(), l.clearBtn, dimTxt.get());
+        }
     }
 
     if (m_items.empty()) {
         if (m_centerFormat) {
-            const wchar_t* msg = L"Clipboard & Shelf empty\nCopy text or drop files/images here to stage";
+            const wchar_t* msg = showCleared
+                ? L"Clipboard cleared\nCopy text or drop files/images here to stage"
+                : L"Clipboard & Shelf empty\nCopy text or drop files/images here to stage";
             dc->DrawTextW(msg, static_cast<UINT32>(std::wcslen(msg)),
                           m_centerFormat.get(), l.listRect, mutedBrush.get());
         }
         return;
     }
 
-    auto now = std::chrono::steady_clock::now();
     bool showCopied = (m_copiedRow >= 0 && now < m_copiedUntil);
 
     for (const auto& rl : l.rows) {
@@ -1327,10 +1479,20 @@ void ClipboardModule::render(
         auto& e = m_items[idx];
         const auto& r = rl.rowRect;
 
-        dc->FillRoundedRectangle(D2D1::RoundedRect(r, 9.0f, 9.0f),
-                                 (m_hoverRow == idx) ? hoverBg.get() : rowBg.get());
-        if (e.pinned) {
-            dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 9.0f, 9.0f), badgeBg.get(), 1.0f);
+        bool isSelected = (m_selectedIndices.count(idx) > 0);
+        if (isSelected) {
+            winrt::com_ptr<ID2D1SolidColorBrush> selBg;
+            dc->CreateSolidColorBrush(
+                D2D1::ColorF(IModule::kUnifiedAccentTint.r, IModule::kUnifiedAccentTint.g, IModule::kUnifiedAccentTint.b, 0.24f * opacity),
+                selBg.put());
+            dc->FillRoundedRectangle(D2D1::RoundedRect(r, 9.0f, 9.0f), selBg.get());
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 9.0f, 9.0f), accentBrush.get(), 1.5f);
+        } else {
+            dc->FillRoundedRectangle(D2D1::RoundedRect(r, 9.0f, 9.0f),
+                                     (m_hoverRow == idx) ? hoverBg.get() : rowBg.get());
+            if (e.pinned) {
+                dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 9.0f, 9.0f), badgeBg.get(), 1.0f);
+            }
         }
 
         D2D1_RECT_F badgeRect = D2D1::RectF(r.left + 8.0f, r.top + 5.0f, r.left + 38.0f, r.bottom - 5.0f);
@@ -1391,6 +1553,32 @@ void ClipboardModule::render(
                           e.pinned ? accentBrush.get() : mutedBrush.get());
         }
     }
+
+    if (m_lassoActive) {
+        D2D1_RECT_F lasso = D2D1::RectF(
+            std::min(m_lassoStartX, m_lassoCurX),
+            std::min(m_lassoStartY, m_lassoCurY),
+            std::max(m_lassoStartX, m_lassoCurX),
+            std::max(m_lassoStartY, m_lassoCurY)
+        );
+        lasso.left = std::clamp(lasso.left, contentRect.left, contentRect.right);
+        lasso.right = std::clamp(lasso.right, contentRect.left, contentRect.right);
+        lasso.top = std::clamp(lasso.top, contentRect.top, contentRect.bottom);
+        lasso.bottom = std::clamp(lasso.bottom, contentRect.top, contentRect.bottom);
+
+        winrt::com_ptr<ID2D1SolidColorBrush> lassoFill;
+        dc->CreateSolidColorBrush(
+            D2D1::ColorF(IModule::kUnifiedAccentTint.r, IModule::kUnifiedAccentTint.g, IModule::kUnifiedAccentTint.b, 0.16f * opacity),
+            lassoFill.put());
+        winrt::com_ptr<ID2D1SolidColorBrush> lassoBorder;
+        dc->CreateSolidColorBrush(
+            D2D1::ColorF(IModule::kUnifiedAccentTint.r, IModule::kUnifiedAccentTint.g, IModule::kUnifiedAccentTint.b, 0.85f * opacity),
+            lassoBorder.put());
+
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(lasso, 4.0f, 4.0f);
+        dc->FillRoundedRectangle(rr, lassoFill.get());
+        dc->DrawRoundedRectangle(rr, lassoBorder.get(), 1.25f);
+    }
 }
 
 bool ClipboardModule::onMouseDown(float x, float y, bool rightButton) {
@@ -1405,10 +1593,16 @@ bool ClipboardModule::onMouseDown(float x, float y, bool rightButton) {
         return false;
     }
 
-    if (countUnpinned() > 0 && ptInRect(x, y, l.clearBtn)) {
-        clearUnpinnedEntries();
+    if (ptInRect(x, y, l.clearBtn)) {
+        if (countUnpinned() > 0) {
+            bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            clearUnpinnedEntries(shiftDown);
+        }
         return true;
     }
+
+    bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
     for (const auto& rl : l.rows) {
         if (rl.isSectionHeader) continue;
@@ -1421,22 +1615,140 @@ bool ClipboardModule::onMouseDown(float x, float y, bool rightButton) {
             return true;
         }
         if (ptInRect(x, y, rl.rowRect)) {
-            m_dragCandidateIdx = rl.dataIndex;
-            m_dragStartX = x;
-            m_dragStartY = y;
+            int idx = rl.dataIndex;
+
+            if (ctrlDown) {
+                if (m_selectedIndices.count(idx) > 0) {
+                    m_selectedIndices.erase(idx);
+                } else {
+                    m_selectedIndices.insert(idx);
+                }
+                m_selectionAnchor = idx;
+                m_dragCandidateIdx = -1;
+                m_plainClickPending = false;
+                m_lassoPending = true;
+                m_lassoActive = false;
+                m_lassoAdditive = true;
+                m_lassoBaseSelection = m_selectedIndices;
+                m_lassoStartX = m_lassoCurX = x;
+                m_lassoStartY = m_lassoCurY = y;
+                return true;
+            }
+            if (shiftDown) {
+                int anchor = (m_selectionAnchor >= 0 && m_selectionAnchor < static_cast<int>(m_items.size()))
+                    ? m_selectionAnchor : idx;
+                int lo = std::min(anchor, idx);
+                int hi = std::max(anchor, idx);
+                m_selectedIndices.clear();
+                for (int k = lo; k <= hi; ++k) {
+                    m_selectedIndices.insert(k);
+                }
+                m_dragCandidateIdx = -1;
+                m_plainClickPending = false;
+                m_lassoPending = true;
+                m_lassoActive = false;
+                m_lassoAdditive = true;
+                m_lassoBaseSelection = m_selectedIndices;
+                m_lassoStartX = m_lassoCurX = x;
+                m_lassoStartY = m_lassoCurY = y;
+                return true;
+            }
+
+            if (m_selectedIndices.count(idx) > 0) {
+                // Already selected: dragging initiates multi-file OLE DoDragDrop after ~5px deadzone
+                m_dragCandidateIdx = idx;
+                m_plainClickPending = true;
+                m_lassoPending = false;
+                m_lassoActive = false;
+                m_dragStartX = x;
+                m_dragStartY = y;
+                return true;
+            }
+
+            // Unselected item: click copies it; dragging starts rubber-band selection
+            m_selectedIndices.clear();
+            m_selectedIndices.insert(idx);
+            m_selectionAnchor = idx;
+            m_dragCandidateIdx = idx;
+            m_plainClickPending = true;
+            m_lassoPending = true;
+            m_lassoActive = false;
+            m_lassoAdditive = false;
+            m_lassoBaseSelection.clear();
+            m_lassoStartX = m_lassoCurX = x;
+            m_lassoStartY = m_lassoCurY = y;
             return true;
         }
     }
+
+    // Empty space inside Clipboard content area: start rubber-band selection
+    if (ptInRect(x, y, m_lastContentRect)) {
+        m_lassoPending = true;
+        m_lassoActive = false;
+        m_lassoAdditive = (ctrlDown || shiftDown);
+        if (m_lassoAdditive) {
+            m_lassoBaseSelection = m_selectedIndices;
+        } else {
+            m_selectedIndices.clear();
+            m_selectionAnchor = -1;
+            m_lassoBaseSelection.clear();
+        }
+        m_lassoStartX = m_lassoCurX = x;
+        m_lassoStartY = m_lassoCurY = y;
+        m_dragCandidateIdx = -1;
+        m_plainClickPending = false;
+        return true;
+    }
+
     return false;
 }
 
 bool ClipboardModule::onMouseMove(float x, float y) {
+    if (m_lassoPending || m_lassoActive) {
+        if (!m_lassoActive && std::hypot(x - m_lassoStartX, y - m_lassoStartY) >= 5.0f) {
+            m_lassoActive = true;
+            m_plainClickPending = false;
+            m_dragCandidateIdx = -1;
+        }
+        if (m_lassoActive) {
+            m_lassoCurX = x;
+            m_lassoCurY = y;
+
+            float lx1 = std::min(m_lassoStartX, m_lassoCurX);
+            float lx2 = std::max(m_lassoStartX, m_lassoCurX);
+            float ly1 = std::min(m_lassoStartY, m_lassoCurY);
+            float ly2 = std::max(m_lassoStartY, m_lassoCurY);
+
+            m_selectedIndices = m_lassoAdditive ? m_lassoBaseSelection : std::set<int>{};
+            Layout l = computeLayout(m_lastContentRect);
+            for (const auto& rl : l.rows) {
+                if (rl.isSectionHeader) continue;
+                bool intersects = !(rl.rowRect.right < lx1 || rl.rowRect.left > lx2 ||
+                                    rl.rowRect.bottom < ly1 || rl.rowRect.top > ly2);
+                if (intersects) {
+                    int idx = rl.dataIndex;
+                    if (idx >= 0 && idx < static_cast<int>(m_items.size())) {
+                        const auto& e = m_items[idx];
+                        if ((e.kind == EntryKind::Files && !e.filePaths.empty()) ||
+                            (e.kind == EntryKind::Image && !e.imageFileName.empty())) {
+                            m_selectedIndices.insert(idx);
+                            if (m_selectionAnchor < 0) m_selectionAnchor = idx;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
     if (m_dragCandidateIdx >= 0) {
         float dx = x - m_dragStartX;
         float dy = y - m_dragStartY;
         if (std::hypot(dx, dy) >= 5.0f) {
             int idx = m_dragCandidateIdx;
             m_dragCandidateIdx = -1;
+            m_plainClickPending = false;
             startDragOut(static_cast<size_t>(idx));
             return true;
         }
@@ -1470,10 +1782,52 @@ bool ClipboardModule::onMouseMove(float x, float y) {
 
 bool ClipboardModule::onMouseUp(float /*x*/, float /*y*/, bool rightButton) {
     if (rightButton) return false;
-    if (m_dragCandidateIdx >= 0) {
+    if (m_lassoActive) {
+        m_lassoActive = false;
+        m_lassoPending = false;
+        m_lassoBaseSelection.clear();
+        m_dragCandidateIdx = -1;
+        m_plainClickPending = false;
+        return true;
+    }
+    m_lassoPending = false;
+    m_lassoBaseSelection.clear();
+
+    if (m_plainClickPending && m_dragCandidateIdx >= 0) {
         int idx = m_dragCandidateIdx;
         m_dragCandidateIdx = -1;
+        m_plainClickPending = false;
+        m_selectedIndices.clear();
+        m_selectedIndices.insert(idx);
+        m_selectionAnchor = idx;
         copyEntryToClipboard(static_cast<size_t>(idx));
+        return true;
+    }
+    m_dragCandidateIdx = -1;
+    m_plainClickPending = false;
+    return false;
+}
+
+bool ClipboardModule::onKeyDown(WPARAM vk) {
+    if (vk == VK_ESCAPE) {
+        if (!m_selectedIndices.empty()) {
+            clearSelection();
+            return true;
+        }
+        return false;
+    }
+    if ((vk == 'A' || vk == 'a') && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+        m_selectedIndices.clear();
+        for (size_t i = 0; i < m_items.size(); ++i) {
+            const auto& e = m_items[i];
+            if ((e.kind == EntryKind::Files && !e.filePaths.empty()) ||
+                (e.kind == EntryKind::Image && !e.imageFileName.empty())) {
+                m_selectedIndices.insert(static_cast<int>(i));
+            }
+        }
+        if (!m_selectedIndices.empty()) {
+            m_selectionAnchor = *m_selectedIndices.begin();
+        }
         return true;
     }
     return false;

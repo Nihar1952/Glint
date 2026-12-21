@@ -468,7 +468,7 @@ void GlintApp::updateHoverAndCursor(bool fromTimer) {
     auto now = std::chrono::steady_clock::now();
     bool isOpeningOrOpen = (m_phase == AnimPhase::Open || m_phase == AnimPhase::EmergingDrop);
 
-    if (inside) {
+    if (inside || m_draggingModule || (m_clipboardModule && m_clipboardModule->isDragOrSelectActive())) {
         m_lastHoverTime = now;
         if (!isOpeningOrOpen) {
             showGlint(false);
@@ -923,7 +923,8 @@ LRESULT GlintApp::handleMainMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         if (!m_settingsOpen && m_modules[m_activeIdx]) {
-            if (m_modules[m_activeIdx].get() == m_searchModule) {
+            if (m_modules[m_activeIdx].get() == m_searchModule ||
+                m_modules[m_activeIdx].get() == m_clipboardModule) {
                 SetForegroundWindow(m_hwnd);
             }
             if (m_modules[m_activeIdx]->onMouseDown(x, y, msg == WM_RBUTTONDOWN)) {

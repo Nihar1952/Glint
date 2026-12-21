@@ -6,8 +6,8 @@ Glint is a lightweight, event-driven Windows Dynamic Island utility built with C
 
 - **Controls**: Live SMTC media deck with album-art Oklab tinting, click-to-expand seek bar, multi-session vertical card swapping, volume/brightness sliders with per-app volume mixer, weather, and live connected Bluetooth device name display.
 - **Search**: Embedded SQLite FTS5 background file indexer with debounced prefix search, blinking input caret, keyboard navigation, and Reveal-in-Explorer support.
-- **Clipboard + Shelf**: Event-driven clipboard history (`AddClipboardFormatListener`) with pinned/staged items and two-way drag-and-drop for text, files, and images.
-- **Low Overhead**: Zero idle polling while hidden, 0.5s hover wake delay, and 0.25s auto-hide.
+- **Clipboard + Shelf**: Event-driven clipboard history (`AddClipboardFormatListener`) with pinned/staged items, two-way drag-and-drop for text/files/images, multi-file selection (`Ctrl+Click`, `Shift+Click`, `Ctrl+A`, rubber-band lasso drag-selection), multi-file `CF_HDROP` drag-out, and a `Clear` button (`Shift+Click` also clears the Windows system clipboard).
+- **Low Overhead**: Zero idle polling while hidden, 0.1s hover wake delay, and 0.1s auto-hide.
 
 ## Option 1: Download & Run (No Setup Required)
 
@@ -18,9 +18,9 @@ Glint is a lightweight, event-driven Windows Dynamic Island utility built with C
 
 ### Quick Controls
 
-- **Open**: Hover at the top-center edge of the screen for 0.5s, or press `Alt + Space`.
+- **Open**: Hover at the top-center edge of the screen for 0.1s, or press `Alt + Space`.
 - **Switch Modules**: Use the mouse scroll wheel or click the `<` / `>` arrows.
-- **Auto-Hide**: Hides automatically 0.25s after your cursor leaves the pill.
+- **Auto-Hide**: Hides automatically 0.1s after your cursor leaves the pill (suppressed during drag-selection or OLE drag-and-drop).
 - **Quit**: Click the top-right power/stop icon (`✕`).
 - **Config**: Saved to `%LOCALAPPDATA%\Glint\settings.ini`.
 

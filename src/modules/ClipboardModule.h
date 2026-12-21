@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,9 @@ public:
     // Called from GlintApp's IDropTarget::Drop
     bool handleDataObjectDrop(IDataObject* dataObj);
 
+    bool isOleDragActive() const { return m_oleDragActive; }
+    bool isDragOrSelectActive() const { return m_oleDragActive || m_lassoActive || m_lassoPending; }
+
     void onWake() override;
     void onSleep() override;
 
@@ -66,6 +70,7 @@ public:
     bool onMouseMove(float x, float y) override;
     bool onMouseUp(float x, float y, bool rightButton) override;
     bool onMouseWheel(float x, float y, int delta) override;
+    bool onKeyDown(WPARAM vk) override;
 
 private:
     struct RowLayout {
@@ -92,7 +97,10 @@ private:
     void togglePin(size_t index);
     bool startDragOut(size_t index);
     void deleteImageFile(const std::wstring& fileName) const;
-    void clearUnpinnedEntries();
+    void clearUnpinnedEntries(bool alsoClearSystemClipboard = false);
+    void clearSelection();
+    void pruneSelection();
+    std::vector<std::wstring> collectSelectedFilePaths(const std::set<int>& indices) const;
     void rebuildOrderedView();
     size_t countPinned() const;
     size_t countUnpinned() const;
@@ -118,11 +126,26 @@ private:
     int m_copiedRow = -1;
     std::wstring m_copiedLabel;
     std::chrono::steady_clock::time_point m_copiedUntil{};
+    std::wstring m_clearedLabel;
+    std::chrono::steady_clock::time_point m_clearedUntil{};
     D2D1_RECT_F m_lastContentRect{};
 
     int m_dragCandidateIdx = -1;
+    bool m_plainClickPending = false;
+    bool m_oleDragActive = false;
+    int m_dragBadgeCount = 0;
     float m_dragStartX = 0.0f;
     float m_dragStartY = 0.0f;
+    bool m_lassoPending = false;
+    bool m_lassoActive = false;
+    bool m_lassoAdditive = false;
+    float m_lassoStartX = 0.0f;
+    float m_lassoStartY = 0.0f;
+    float m_lassoCurX = 0.0f;
+    float m_lassoCurY = 0.0f;
+    std::set<int> m_lassoBaseSelection;
+    std::set<int> m_selectedIndices;
+    int m_selectionAnchor = -1;
     uint64_t m_nextImageId = 1;
 
     winrt::com_ptr<IDWriteTextFormat> m_headerFormat;
