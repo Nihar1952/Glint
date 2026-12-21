@@ -1,0 +1,39 @@
+# Build outputs and CMake/Ninja artifacts
+build/
+out/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+build.ninja
+.ninja_deps
+.ninja_log
+compile_commands.json
+
+# Compiled binaries and MSVC intermediates
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.ipdb
+*.iobj
+
+# Local SQLite databases and runtime caches
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Editor and OS metadata
+.vs/
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+.idea/
+Thumbs.db
+desktop.ini
